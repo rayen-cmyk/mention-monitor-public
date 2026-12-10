@@ -1,0 +1,60 @@
+name: Link WhatsApp
+
+on:
+  workflow_dispatch:
+    inputs:
+      phone:
+        description: "WhatsApp number to link: digits only, with country code (example 9715XXXXXXXX)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mention-monitor
+  cancel-in-progress: false
+
+jobs:
+  link:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "20"
+
+      - name: Check the session passphrase exists
+        env:
+          WA_SESSION_KEY: ${{ secrets.WA_SESSION_KEY || secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          if [ -z "$WA_SESSION_KEY" ]; then
+            echo "::error::No passphrase available: add the WA_SESSION_KEY or TELEGRAM_BOT_TOKEN secret and run this again."
+            exit 1
+          fi
+
+      - name: Install the WhatsApp library
+        run: cd whatsapp && npm install --no-audit --no-fund
+
+      - name: Link (the pairing code is sent to your Telegram bot and printed here)
+        env:
+          WA_PHONE: ${{ inputs.phone }}
+          WA_GROUP_NAME: ${{ vars.WA_GROUP_NAME }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          rm -rf wa_auth
+          node whatsapp/send.mjs link
+
+      - name: Save the encrypted session
+        env:
+          WA_SESSION_KEY: ${{ secrets.WA_SESSION_KEY || secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          tar -czf - wa_auth | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:WA_SESSION_KEY -out wa_session.enc
+          rm -rf wa_auth
+          git config user.name "mention-monitor"
+          git config user.email "mention-monitor@users.noreply.github.com"
+          git add wa_session.enc wa_posted.json
+          git diff --cached --quiet || git commit -m "Link WhatsApp sender"
+          git push

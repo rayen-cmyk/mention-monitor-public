@@ -1,0 +1,132 @@
+name: Mention monitor
+
+on:
+  push:
+    paths:
+      - ig_found.txt        # the Instagram lookout saved new links
+  # Uncomment these two lines once your names and secrets are set, to run every 30 minutes:
+  # schedule:
+  #   - cron: "17,47 * * * *"
+  workflow_dispatch:        # lets you press "Run workflow" by hand
+    inputs:
+      resend:
+        description: "Send recent articles again (ignore what was already sent)"
+        type: boolean
+        default: false
+      whatsapp_test:
+        description: "Send a recent article to your own WhatsApp chat as a test (not to the group)"
+        type: boolean
+        default: false
+      whatsapp_note:
+        description: "One-off plain message to post in the WhatsApp group"
+        type: string
+        default: ""
+      outbox_only:
+        description: "Record items in outbox.json without sending to Telegram"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write           # needed to save seen.json back to the repository
+
+concurrency:
+  group: mention-monitor
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Check sources and send to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GOOGLE_ALERT_FEEDS: ${{ secrets.GOOGLE_ALERT_FEEDS }}
+          IGNORE_SEEN: ${{ inputs.resend }}
+          OUTBOX_ONLY: ${{ inputs.outbox_only }}
+        run: python monitor.py
+
+      - name: Anything for WhatsApp?
+        id: wa
+        if: always()
+        env:
+          WA_TEST: ${{ inputs.whatsapp_test }}
+          WA_NOTE: ${{ inputs.whatsapp_note }}
+        run: python whatsapp/pending.py >> "$GITHUB_OUTPUT"
+
+      - name: Any Instagram posts for WhatsApp?
+        id: ig
+        if: always()
+        run: python instagram/queue.py >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v6
+        if: always() && (steps.wa.outputs.todo == 'yes' || steps.ig.outputs.todo == 'yes')
+        with:
+          node-version: "20"
+
+      - name: Post new mentions to the WhatsApp group
+        if: always() && steps.wa.outputs.todo == 'yes'
+        continue-on-error: true
+        env:
+          WA_SESSION_KEY: ${{ secrets.WA_SESSION_KEY || secrets.TELEGRAM_BOT_TOKEN }}
+          WA_GROUP_NAME: ${{ vars.WA_GROUP_NAME }}
+          WA_TEST: ${{ inputs.whatsapp_test }}
+          WA_NOTE: ${{ inputs.whatsapp_note }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ -z "$WA_SESSION_KEY" ]; then echo "::warning::WA_SESSION_KEY secret is missing"; exit 0; fi
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:WA_SESSION_KEY -in wa_session.enc | tar -xzf -
+          (cd whatsapp && npm install --no-audit --no-fund --silent)
+          status=0
+          node whatsapp/send.mjs send || status=$?
+          tar -czf - wa_auth | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:WA_SESSION_KEY -out wa_session.enc
+          rm -rf wa_auth
+          exit $status
+
+      - name: Post new Instagram finds to the SM Feedback WhatsApp group
+        if: always() && steps.ig.outputs.todo == 'yes'
+        continue-on-error: true
+        env:
+          WA_SESSION_KEY: ${{ secrets.WA_SESSION_KEY || secrets.TELEGRAM_BOT_TOKEN }}
+          WA_GROUP_NAME: ${{ vars.IG_WA_GROUP_NAME || 'Social Feedback' }}
+          OUTBOX_FILE: ig_outbox.json
+          WA_POSTED_FILE: ig_posted.json
+          WA_MAX_PER_RUN: "8"
+          WA_LINK_ONLY: "1"
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ -z "$WA_SESSION_KEY" ]; then echo "::warning::WA_SESSION_KEY secret is missing"; exit 0; fi
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:WA_SESSION_KEY -in wa_session.enc | tar -xzf -
+          (cd whatsapp && npm install --no-audit --no-fund --silent)
+          status=0
+          node whatsapp/send.mjs send > ig_send.log 2>&1 || status=$?
+          cat ig_send.log
+          tar -czf - wa_auth | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:WA_SESSION_KEY -out wa_session.enc
+          rm -rf wa_auth
+          if [ "$status" -ne 0 ] && [ -n "$TELEGRAM_BOT_TOKEN" ]; then
+            chat="$TELEGRAM_CHAT_ID"
+            [ -z "$chat" ] && chat=$(python -c "import json;print(json.load(open('seen.json')).get('chat_id',''))" 2>/dev/null || true)
+            [ -n "$chat" ] && curl -s -o /dev/null --form-string "chat_id=$chat" \
+              --form-string "text=⚠️ Instagram links could not be posted to the WhatsApp group \"$WA_GROUP_NAME\": $(tail -n 1 ig_send.log)" \
+              "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage" || true
+          fi
+          rm -f ig_send.log
+          exit $status
+
+      - name: Save the list of sent articles
+        if: always()
+        run: |
+          git config user.name "mention-monitor"
+          git config user.email "mention-monitor@users.noreply.github.com"
+          for f in seen.json outbox.json wa_session.enc wa_posted.json ig_outbox.json ig_posted.json; do [ -e "$f" ] && git add "$f"; done
+          git diff --cached --quiet || git commit -m "Update monitor state"
+          git push || (git pull --rebase -q && git push)
